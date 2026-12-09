@@ -22,6 +22,7 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
+    model_config_of,
     resolved_view,
     resolving_view,
 )
@@ -370,6 +371,20 @@ def check_server_args(server_args: Any):
         1,
         cfg.tp_size,
     ), "moe_dense_tp_size only supports None, 1, or tp_size currently"
+
+    if cfg.kda_o_proj_tp_size is not None:
+        if cfg.kda_o_proj_tp_size != 1:
+            raise ValueError("--kda-o-proj-tp-size only supports 1")
+        view = resolved_view(server_args)
+        if not view.enable_cp_tp_group_sharing or not view.enable_prefill_cp:
+            raise ValueError(
+                "--kda-o-proj-tp-size 1 requires interleave prefill CP with "
+                "--attn-cp-size equal to --tp-size and greater than 1"
+            )
+        if model_config_of(server_args).hf_config.architectures[0] != (
+            "Glm5NextForConditionalGeneration"
+        ):
+            raise ValueError("--kda-o-proj-tp-size 1 only supports GLM-5.3-Flash")
 
     # Check served model name to not have colon as it is reserved for LoRA adapter syntax
     if not is_runai_obj_uri(cfg.served_model_name):

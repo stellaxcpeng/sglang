@@ -601,5 +601,6 @@ POSITIONAL_FIELD_ORDER = (
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
     "disable_mamba_decode_tracking",
+    "kda_o_proj_tp_size",
 )
 # fmt: on
