@@ -360,10 +360,29 @@ class TestNPUW4A4MXFP4MoE(CustomTestCase):
                     ascend_runner._uses_fused_gmm1(kernel, self._runner_config()),
                     transport.is_none(),
                 )
-                with self.assertRaisesRegex(NotImplementedError, "swiglu_limit"):
+                self.assertFalse(
                     ascend_runner._uses_fused_gmm1(
                         kernel, self._runner_config(swiglu_limit=7.0)
                     )
+                )
+                with self.assertRaisesRegex(NotImplementedError, "swiglu_limit"):
+                    ascend_runner._uses_fused_gmm1(
+                        kernel, self._runner_config(activation="situ", swiglu_limit=7.0)
+                    )
+
+    def test_w4a4_clips_before_down_projection_quantization(self):
+        layer = SimpleNamespace(
+            w13_kernel=NPUW4A4MXFP4MoEMethod("w13", use_fused_gmm1=True),
+            w2_kernel=NPUW4A4MXFP4MoEMethod("w2"),
+        )
+        with patch.object(
+            ascend_runner, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE
+        ):
+            runner = ascend_runner.AscendRunnerCore(
+                self._runner_config(layer=layer, swiglu_limit=7.0)
+            )
+        self.assertIsInstance(runner.activation, ascend_runner.NPUSwigluWithLimit)
+        self.assertEqual(runner.activation.limit, 7.0)
 
     def test_custom_activations_keep_the_unfused_runner_path(self):
         kernel = NPUW4A4MXFP4MoEMethod("w13", use_fused_gmm1=True)
