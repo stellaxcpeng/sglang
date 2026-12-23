@@ -1,12 +1,12 @@
 # GLM-5.3-Flash 在 Ascend 950 上的 W4A4C8 适配与验收
 
-两个仓库使用同名本地分支 `codex/glm53-flash-w4a4c8-hif8`。SGLang 基于 upstream/main 的 `0d07f7bc31`，sgl-kernel-npu 基于 origin/main 的 `9e3d998c`。下列步骤用于首次真机验证，尚未完成 NPU 实测。
+两个仓库使用同名本地分支 `codex/glm53-flash-w4a4c8-hif8`。SGLang 基于 upstream/main 的 `0d07f7bc31`，sgl-kernel-npu 基于 origin/main 的 `9e3d998c`。已在 Ascend 950DT 和 CANN 9.2.0 上通过三个算子数值测试。TP8 单机混部开启 NEXTN 后，服务已完成图捕获，curl 请求 `2+2` 返回 `4`。任务精度另以完整评测结果为准。
 
 ## 适配范围
 
-- 权重与激活沿用 ModelSlim 按层分发的 W4A4 逻辑，包括现有的 `W4A4_MXFP4` Linear 和 MoE。保留权重中声明的混合精度和 BF16 层。KDA 和卷积状态不使用 HiF8。
+- 权重与激活沿用 ModelSlim 按层分发的 W4A4 逻辑，包括现有的 `W4A4_MXFP4` Linear 和 MoE。保留权重中声明的混合精度和 BF16 层。W4A4 MXFP4 MoE 设置正的 `swiglu_limit` 时，拆开第一阶段矩阵乘与激活，复用 `NPUSwigluWithLimit` 裁剪 gate 和 up，随后由下投影对浮点激活做 MXFP4 动态量化。KDA 和卷积状态不使用 HiF8。
 - 仅在 Ascend 950 的 KPool DSA 上显式启用 `--kv-cache-dtype hif8`。要求 BF16 计算、512 维 latent、RoPE 维度 0。首版关闭 PCP、DCP、稀疏 KV offload、FIA NZ 和自定义 INT8 indexer。
-- 检查每个 DSA 层的 `self_attn.quant_type` 为 `QK_HIF8_PER_TENSOR`，并加载 `self_attn.fa_q.scale`、`self_attn.fa_k.scale`。允许单值或所有元素完全相同的向量，各 TP rank 使用同一标量。缺失、非正、非有限或非均匀 scale 均报错。真实模型的量化描述和权重需上机核对。
+- 检查每个 DSA 层的 `self_attn.quant_type` 为 `QK_HIF8_PER_TENSOR`，并加载 `self_attn.fa_q.scale`、`self_attn.fa_k.scale`。允许单值或所有元素完全相同的向量，各 TP rank 使用同一标量。缺失、非正、非有限或非均匀 scale 均报错。实测权重有 12 组 Q/K 标定，含第 45 层 MTP。
 - Q 完成吸收投影、K 完成归一化后，用 BF16 倒数 scale 量化。KV 以 uint8 保存 HiFloat8 原始字节，每层每 token 512 字节。算子接收原始 FP32 descale。KPool 索引缓存独立使用 E4M3 和 FP32 scale。
 - 新增 `sgl_kernel_npu.operators.attention.quant_sparse_flash_mla` 和配套的 `quant_sparse_flash_mla_metadata`，两个入口均固定 `quant_mode=1`。沿用已有注册机制和按当前可用核数计算 metadata 长度的逻辑。保留原有 `kv_quant_sparse_flash_attention`、DSV4 及 GPU 执行路径。
 - 沿用 KPool 的逻辑 token 索引和物理页表。每层单独排序，负数放末尾，避免改写共享 TopK。GLM 没有可学习的 sink，使用极小 FP32 logit 消除虚拟 token 对 softmax 的影响。用单 key 输出等于对应 latent 的测试验证这一点。
@@ -19,7 +19,7 @@
 
 ## 上机准备
 
-**首要适配和验收环境为 CANN 9.2.0 + Ascend 950PR/950DT（arch 3510）。** 9.3 仅保留兼容配置。[CANN 9.2.0 发布说明](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/softwareinst/releasenote/9.2.0/release-notes_en.md) 已列出两项算子。[9.2 接口文档](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/API/aolapi/context/ops-transformer/torchapi_quant_sparse_flash_mla.md) 说明了 HiFloat8 per-tensor 和分页稀疏输入。实际编译、图回放和模型精度仍需在 9.2.0 真机验收。
+**首要适配和验收环境为 CANN 9.2.0 + Ascend 950PR/950DT（arch 3510）。** 9.3 仅保留兼容配置。[CANN 9.2.0 发布说明](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/softwareinst/releasenote/9.2.0/release-notes_en.md) 已列出两项算子。[9.2 接口文档](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/API/aolapi/context/ops-transformer/torchapi_quant_sparse_flash_mla.md) 说明了 HiFloat8 per-tensor 和分页稀疏输入。本次真机验证用已有 wheel 的独立副本加载分支 Python 入口。该 wheel 缺少两项算子，走 9.2.0 SDK 自带的配套实现，metadata 长度为 1024。以下整包重编路径仍需单独验收。
 
 本分支将两项算子从同一份 ops-transformer 源码（`525196cfc19a1592d307bb8e8822f67085aafac5`）打包。主算子需要 AI Core，metadata 需要 AICPU，请使用包含 HCC 交叉编译器的完整开发工具包。文档中的 metadata 示例长度为 1024，锁定源码按有效核数对齐到 1024 的倍数。不要把系统安装的算子与 wheel 内部的 metadata 混用。
 
@@ -54,13 +54,15 @@ python3 -m pytest -q -rs tests/python/operators/attention/test_quant_sparse_flas
 
 ```bash
 export PYTHONPATH="$PWD/python:${PYTHONPATH:-}"
-export ASCEND_USE_FIA=1 HCCL_BUFFSIZE=256 TORCH_TRANSFER_TO_NPU=1
+unset TORCH_TRANSFER_TO_NPU  # Let SGLang initialize torch_npu after device discovery.
+export ASCEND_USE_FIA=1 HCCL_BUFFSIZE=256
 export TORCHINDUCTOR_NPU_BACKEND=ascendc
 export SGLANG_OPT_USE_TILELANG_MHC_PRE=False SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
 python3 -m pytest -q test/registered/unit/npu/attention/test_npu_hif8_sparse_mla.py
 
 base=(--model-path "$MODEL_PATH" --quantization modelslim --attention-backend ascend
+      --dtype bfloat16 --reasoning-parser glm45
       --device npu --tp-size 8 --trust-remote-code --mem-fraction-static 0.83
       --chunked-prefill-size 8192 --max-prefill-tokens 8192 --page-size 64
       --max-running-requests 16 --mamba-track-interval 512
