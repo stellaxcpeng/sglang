@@ -19,18 +19,38 @@
 
 ## 上机准备
 
-使用匹配的 Linux、CANN、PyTorch 和 torch_npu。建议先验证 CANN 9.3。9.2 和 9.3 的 arch35 构建清单都加入了锁定版本的 ops-transformer 算子，两个版本的编译和执行均待验证。请在新构建目录只保留本次生成的 wheel。
+**首要适配和验收环境为 CANN 9.2.0 + Ascend 950PR/950DT（arch 3510）。** 9.3 仅保留兼容配置。[CANN 9.2.0 发布说明](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/softwareinst/releasenote/9.2.0/release-notes_en.md) 已列出两项算子。[9.2 接口文档](https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/920/API/aolapi/context/ops-transformer/torchapi_quant_sparse_flash_mla.md) 说明了 HiFloat8 per-tensor 和分页稀疏输入。实际编译、图回放和模型精度仍需在 9.2.0 真机验收。
+
+本分支将两项算子从同一份 ops-transformer 源码（`525196cfc19a1592d307bb8e8822f67085aafac5`）打包。主算子需要 AI Core，metadata 需要 AICPU，请使用包含 HCC 交叉编译器的完整开发工具包。文档中的 metadata 示例长度为 1024，锁定源码按有效核数对齐到 1024 的倍数。不要把系统安装的算子与 wheel 内部的 metadata 混用。
+
+使用匹配的 Linux、PyTorch 和 torch_npu。下面的 `--cann-version` 只用于离线查看构建计划。正式构建读取实际激活的 SDK，先检查版本，避免误用指向其他版本的默认路径。
 
 在 sgl-kernel-npu 分支根目录执行
 
 ```bash
+set -e
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python3 setup.py --arch-version 3510 --plan --cann-version 9.2.0 --third-party ops_transformer
+python3 -m pytest -q tests/python/sgl_kernel_npu/test_quant_sparse_flash_mla_cpu.py
+python3 - <<'PY'
+import sys
+sys.path.insert(0, "python/sgl_kernel_npu")
+from build_tools.third_party import detect_cann_version, resolve_plan
+sdk = detect_cann_version()
+if sdk != "9.2.0":
+    raise SystemExit(f"Expected CANN 9.2.0, found {sdk}. Source the 9.2.0 set_env.sh first.")
+pair = {"quant_sparse_flash_mla", "quant_sparse_flash_mla_metadata"}
+if not any(pair <= set(item["ops"]) and item["has_aicpu"] and item["python_bindings"]
+           for item in resolve_plan(sdk, "3510") if item["name"] == "sgl_ops_transformer"):
+    raise SystemExit("Missing HiF8 operator pair in the 9.2.0 arch35 profile")
+print("CANN 9.2.0 arch35 HiF8 build plan OK")
+PY
 python3 setup.py --arch-version 3510
 python3 -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 python3 -m pytest -q -rs tests/python/operators/attention/test_quant_sparse_flash_mla.py
 ```
 
-两个数值用例都应执行通过。若出现 skip，先检查设备类型、torch_npu 和 wheel。再进入 SGLang 分支根目录，在已经安装 SGLang Ascend 依赖的环境中设置已授权的本地权重目录 `MODEL_PATH`。
+三个数值用例都应执行通过，覆盖单 token、4 token 验证和 64 行物理页配合非对齐 TopK 尾部。若出现 skip，先检查设备类型、torch_npu 和 wheel。再进入 SGLang 分支根目录，在已经安装 SGLang Ascend 依赖的环境中设置已授权的本地权重目录 `MODEL_PATH`。
 
 ```bash
 export PYTHONPATH="$PWD/python:${PYTHONPATH:-}"
