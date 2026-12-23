@@ -965,6 +965,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 raise ValueError(kv_capability.unsupported_reason)
             assert kv_capability.kv_cache_dtype == dtype
         self.kv_capability = kv_capability
+        if dtype == torch.uint8 and (self.use_fia_nz or index_head_dim is None):
+            raise ValueError("HiF8 DSA requires a row-major KPool cache")
         # C8 (8-bit cache): the DSA main KV is the packed one-byte quantized
         # record (latent | bf16 rope | scales), FP8 on arch35 and INT8 on A2.
         self.dsa_kv_cache_store_c8 = (
@@ -1582,6 +1584,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             )
 
         modelslim_kv_scheme = getattr(layer, "scheme", None)
+        if self.dtype == torch.uint8 and modelslim_kv_scheme is None:
+            raise ValueError(f"Missing HiF8 scales for DSA layer {layer_id}")
         if modelslim_kv_scheme is not None:
             cache_k, cache_v, _ = modelslim_kv_scheme.quantize_cache(cache_k, cache_v)
         elif cache_k.dtype != self.dtype:

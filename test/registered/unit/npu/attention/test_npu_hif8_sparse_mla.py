@@ -1,0 +1,201 @@
+"""CPU contracts for the GLM HiF8 sparse attention path."""
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sglang.srt.hardware_backend.npu.attention.hif8_sparse_mla import HiF8SparseMLA
+from sglang.srt.hardware_backend.npu.kv_capability import resolve_kv_capability
+from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+    ModelSlimQKHiF8PerTensorScheme,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+
+def _layer(index, q_scale=0.5, k_scale=0.25):
+    layer = torch.nn.Module()
+    layer.layer_id = index
+    layer.scaling = 0.125
+    scheme = ModelSlimQKHiF8PerTensorScheme(f"model.layers.{index}.self_attn", "hif8")
+    scheme.create_weights(layer, kv_lora_rank=512, qk_rope_head_dim=0)
+    layer.scheme = scheme
+    if q_scale is not None:
+        layer.fa_q_scale.weight_loader(layer.fa_q_scale, torch.tensor(q_scale))
+    layer.fa_k_scale.weight_loader(layer.fa_k_scale, torch.full((8, 1), k_scale))
+    scheme.process_weights_after_loading(layer)
+    return layer
+
+
+@pytest.mark.parametrize(
+    "scale", [0.0, -1.0, float("inf"), float("nan"), None, [1.0, 2.0], []]
+)
+def test_invalid_static_scales(scale):
+    with pytest.raises(ValueError, match="scale"):
+        _layer(0, q_scale=scale)
+
+
+def test_dsa_storage():
+    cap = resolve_kv_capability(
+        kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="950"
+    )
+    assert cap.supported and not cap.main_kv_packed
+    assert cap.main_kv_scale_dtype is None
+    assert cap.indexer_quant and cap.indexer_kv_dtype == torch.float8_e4m3fn
+    assert cap.indexer_scale_dtype == torch.float32
+    assert not resolve_kv_capability(
+        kv_cache_dtype=torch.uint8, is_arch35=False, soc_name="A3"
+    ).supported
+    fp8 = resolve_kv_capability(
+        kv_cache_dtype=torch.float8_e4m3fn, is_arch35=True, soc_name="950"
+    )
+    assert fp8.main_kv_packed and fp8.main_kv_scale_dtype == torch.float32
+
+
+class _ReferenceOps:
+    """CPU operator double for exactly representable nonnegative integer codes.
+
+    This checks scale direction, page lookup and sparse softmax, not HiF8 rounding.
+    """
+
+    def __init__(self):
+        self.plans = []
+
+    @staticmethod
+    def get_quant_sparse_flash_mla_metadata_size(device):
+        return 1024
+
+    def quant_sparse_flash_mla_metadata(self, **kw):
+        self.plans.append(
+            (
+                kw["cu_seqlens_q"].clone(),
+                kw["ori_topk_length"].clone(),
+                kw["seqused_q"].clone(),
+            )
+        )
+        assert kw["ori_mask_mode"] == 0 and kw["layout_kv"] == "PA_BBND"
+        return torch.full((1024,), len(self.plans), dtype=torch.int32)
+
+    def quant_sparse_flash_mla(self, q, **kw):
+        assert kw["metadata"][0] == len(self.plans)
+        cu, lengths, used = self.plans[-1]
+        assert cu[-1] == q.shape[0]
+        assert torch.equal(used, kw["seqused_q"])
+        assert torch.equal(cu, kw["cu_seqlens_q"])
+        assert torch.equal(lengths, kw["ori_topk_length"])
+        cache = kw["ori_kv"].float() * kw["ori_kv_descale"]
+        out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
+        for b, (start, end) in enumerate(zip(cu[:-1], cu[1:])):
+            pages = cache[kw["ori_block_table"][b].long()].flatten(0, 1)[:, 0]
+            assert used[b] <= end - start
+            for row in range(start, start + used[b]):
+                ids = kw["ori_sparse_indices"][row, 0, : lengths[row, 0]]
+                assert torch.all((ids >= 0) & (ids < kw["seqused_ori_kv"][b]))
+                assert torch.equal(ids, ids.sort().values)
+                kv = pages[ids.long()]
+                score = (q[row].float() * kw["q_descale"]) @ kv.T * kw["softmax_scale"]
+                probs = torch.cat([score, kw["sinks"][:, None]], dim=1).softmax(-1)
+                out[row] = probs[:, :-1] @ kv
+        return out, None
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_decode_and_mtp_plan_lifetime(monkeypatch, width):
+    def encode(x, reciprocal, offset, dtype, axis, div_mode):
+        assert x.dtype == reciprocal.dtype == torch.bfloat16
+        assert offset is None and dtype == "hif8" and axis == -1 and not div_mode
+        return (x * reciprocal).to(torch.uint8)
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_quantize=encode, hifloat8="hif8")
+    )
+    ops = _ReferenceOps()
+    rows = 2 * width
+    state = HiF8SparseMLA(ops, "cpu", 2, 2, rows)
+    addresses = [
+        x.data_ptr() for x in (state.plan, state.cu_q, state.lengths, state.sinks)
+    ]
+    table = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+    ends = torch.tensor([width, rows])
+    lens = torch.tensor([4, 4], dtype=torch.int32)
+    q = torch.zeros(rows, 2, 512, dtype=torch.bfloat16)
+    q[:, :, 0] = 2
+    latent = torch.zeros(2, 2, 1, 512, dtype=torch.bfloat16)
+    latent[:, :, 0, 0] = torch.tensor([[3, 4], [1, 2]])
+    indices = torch.tensor([[2, -1, 0, -1]] * rows, dtype=torch.int32)
+    original = indices.clone()
+
+    def run(layer, ids):
+        cache, _, _ = layer.scheme.quantize_cache(latent, None)
+        assert cache.dtype == torch.uint8 and cache.shape[-1] == 512
+        return state.forward(
+            layer, q, cache, ids, table, ends, lens, width, fixed_width=True
+        )
+
+    result = run(_layer(2), indices)
+    values = torch.tensor([1.0, 3.0])
+    expected = torch.softmax(values * 0.25, 0) @ values
+    torch.testing.assert_close(result[:, :, 0], expected.bfloat16().expand(rows, 2))
+    assert torch.equal(indices, original)
+    # A later DSA layer has different selections and static scales but the same counts.
+    other = run(_layer(6, 0.25, 0.5), indices + (indices >= 0).int())
+    torch.testing.assert_close(
+        other[:, :, 0], (expected + 1).bfloat16().expand(rows, 2)
+    )
+    assert len(ops.plans) == 1
+    # Same capture bucket, new batch. Mask stale indices in graph padding.
+    ends[1] = width
+    indices[:, 0] = -1
+    result = run(_layer(2), indices)
+    assert len(ops.plans) == 2
+    assert ops.plans[-1][0].tolist() == [0, width, rows]
+    assert ops.plans[-1][2].tolist() == [width, 0]
+    assert torch.all(result[:width, :, 0] == 1)
+    assert torch.count_nonzero(result[width:]) == 0
+    assert addresses == [
+        x.data_ptr() for x in (state.plan, state.cu_q, state.lengths, state.sinks)
+    ]
+    # Draft has a separate plan, even for identical geometry.
+    state = HiF8SparseMLA(ops, "cpu", 2, 2, rows)
+    run(_layer(0), indices)
+    assert len(ops.plans) == 3
+
+
+def test_variable_prefill_and_combined_storage(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            npu_quantize=lambda x, scale, *_: (x * scale).to(torch.uint8),
+            hifloat8="hif8",
+        ),
+    )
+    ops = _ReferenceOps()
+    state = HiF8SparseMLA(ops, "cpu", 2, 1, 4)
+    layer = _layer(3)
+    latent = torch.ones(2, 2, 1, 512, dtype=torch.bfloat16)
+    latent[1] *= 2
+    k, rope, _ = layer.scheme.quantize_cache(latent, latent[..., :0])
+    cache = torch.cat([k, rope], dim=-1)
+    assert cache.dtype == torch.uint8
+    q = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+    output = state.forward(
+        layer,
+        q,
+        cache,
+        torch.tensor([[0, -1], [1, 0], [0, -1], [1, 0]]),
+        torch.tensor([[1], [0]], dtype=torch.int32),
+        torch.tensor([2, 3]),
+        torch.tensor([2, 1], dtype=torch.int32),
+        4,
+    )
+    assert ops.plans[0][0].tolist() == [0, 2, 4]
+    assert ops.plans[0][2].tolist() == [2, 1]
+    assert output[:, 0, 0].tolist() == [2, 2, 1, 0]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

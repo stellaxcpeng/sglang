@@ -11,7 +11,13 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
 )
+from sglang.srt.hardware_backend.npu.attention.hif8_sparse_mla import HiF8SparseMLA
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_cumulative_query_lens,
+    dsa_token_shard_key_lens,
+    get_dsa_token_shard_plan,
+)
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
@@ -75,6 +81,7 @@ class AscendDSAForwardMetadata(ForwardMetadata):
     kpool_write_plan: Optional[KPoolWritePlan] = None
     # None outside PCP; padding is excluded from pooled-indexer queries.
     cp_query_num_tokens: Optional[int] = None
+    hif8: Optional[HiF8SparseMLA] = None
     cp_read_metadata: Optional[AscendDSACPReadMetadata] = None
 
 
@@ -118,6 +125,14 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         self.needs_cpu_seq_lens = True
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
+        self.use_hif8 = getattr(model_runner, "kv_cache_dtype_str", None) == "hif8"
+        if self.use_hif8:
+            if self.dcp_size > 1 or self.attn_cp_size > 1:
+                raise ValueError("HiF8 DSA does not support PCP or DCP")
+            if self.enable_sparsity_driven_kv_offload:
+                raise ValueError("HiF8 DSA requires the native KV pool")
+            if model_runner.server_args.indexer_kv_cache_dtype is not None:
+                raise ValueError("HiF8 DSA uses the FP8 KPool indexer")
 
         if self.dsa_index_kpool > 1:
             assert self.page_size % self.dsa_index_kpool == 0, (
@@ -128,6 +143,43 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             # Allocator pages own a whole index page; attention still reads
             # 128-token physical KV pages. Metadata inherits this value.
             self.page_size //= self.dsa_index_kpool
+
+    def _new_hif8_state(self, batch, heads, capacity):
+        from sgl_kernel_npu.operators import attention
+
+        return HiF8SparseMLA(attention, self.device, batch, heads, capacity)
+
+    def _forward_hif8_sparse(self, q, cache, indices, layer, forward_batch, is_prefill):
+        if q.shape[0] == 0:
+            return q
+        metadata = self.forward_metadata
+        shard = get_dsa_token_shard_plan(forward_batch) if is_prefill else None
+        if shard is not None:
+            query_ends = dsa_token_shard_cumulative_query_lens(
+                forward_batch, shard, q.device
+            )
+            kv_lens = dsa_token_shard_key_lens(forward_batch, shard, q.device)
+            max_q = q.shape[0]
+        else:
+            query_ends = metadata.pool_query_ends
+            kv_lens = metadata.cache_lens_int32
+            max_q = q.shape[0] if is_prefill else q.shape[0] // kv_lens.numel()
+        if metadata.hif8 is None:
+            # Eager prefill can redistribute query heads across TP ranks.
+            metadata.hif8 = self._new_hif8_state(
+                kv_lens.numel(), q.shape[1], q.shape[0]
+            )
+        return metadata.hif8.forward(
+            layer,
+            q,
+            cache,
+            self._pad_topk_indices(indices, q.shape[0]),
+            metadata.real_page_table,
+            query_ends,
+            kv_lens,
+            max_q,
+            fixed_width=not is_prefill,
+        )
 
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
@@ -145,6 +197,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # DSA derives effective lengths from the raw graph inputs after the base
         # update. Keep a separate buffer for each backend and capture bucket.
         metadata.seq_lens = seq_lens.clone()
+        if self.use_hif8:
+            width = (
+                self.speculative_num_draft_tokens
+                if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+                else 1
+            )
+            capacity = max(
+                bs * width, out_cache_loc.shape[0] if out_cache_loc is not None else 0
+            )
+            metadata.hif8 = self._new_hif8_state(bs, self.tp_q_head_num, capacity)
         return metadata
 
     def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:

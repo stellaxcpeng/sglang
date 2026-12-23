@@ -167,6 +167,25 @@ def configure_kv_cache_dtype(
         kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
         kv_cache_dtype = torch.bfloat16
+    elif server_args_kv_cache_dtype == "hif8":
+        if not current_platform.is_npu():
+            raise ValueError("--kv-cache-dtype hif8 requires Ascend 950")
+        from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+
+        if (
+            model_config is None
+            or not is_deepseek_dsa(model_config.hf_config)
+            or get_dsa_index_kpool(model_config.hf_config) <= 1
+            or model_config.qk_rope_head_dim != 0
+            or model_config.kv_lora_rank != 512
+            or model_dtype != torch.bfloat16
+            or model_config.quantization != "modelslim"
+        ):
+            raise ValueError(
+                "--kv-cache-dtype hif8 requires ModelSlim BF16 KPool DSA "
+                "with a 512-wide NoPE latent"
+            )
+        kv_cache_dtype = torch.uint8
     elif server_args_kv_cache_dtype == "int8":
         # Startup checks and the NPU capability admit it for DSA on A2 only.
         kv_cache_dtype = torch.int8

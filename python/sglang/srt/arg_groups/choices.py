@@ -79,6 +79,7 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "bf16",
     "bfloat16",
     "int8",
+    "hif8",
     "nvfp4",
     "fp4_mx_block16",
     "fp4_e4m3_block16",

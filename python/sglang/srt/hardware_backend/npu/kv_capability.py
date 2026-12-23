@@ -51,6 +51,19 @@ def resolve_kv_capability(
     is_arch35: bool,
     soc_name: str,
 ) -> PackedQuantKvCapability:
+    if kv_cache_dtype == torch.uint8:
+        # HiF8 latents carry no inline scales. KPool keeps token-wise FP8 keys.
+        return PackedQuantKvCapability(
+            kv_cache_dtype=kv_cache_dtype,
+            main_kv_packed=False,
+            main_kv_scale_dtype=None,
+            indexer_quant=True,
+            indexer_kv_dtype=torch.float8_e4m3fn,
+            indexer_scale_dtype=torch.float32,
+            unsupported_reason=None
+            if is_arch35
+            else f"HiF8 requires Ascend 950, got {soc_name}",
+        )
     if kv_cache_dtype == torch.float8_e4m3fn:
         if is_arch35:
             return PackedQuantKvCapability(

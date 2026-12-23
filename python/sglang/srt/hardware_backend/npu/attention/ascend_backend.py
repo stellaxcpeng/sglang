@@ -391,6 +391,8 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    use_hif8 = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
@@ -2521,6 +2523,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
         q_nope, q_pe = q, q_rope
         k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+
+        if self.use_hif8:
+            return self._forward_hif8_sparse(
+                q_nope, k_nope, topk_indices, layer, forward_batch, is_prefill
+            )
 
         # The BF16 MLA interface needs explicit zero RoPE tensors.
         if (

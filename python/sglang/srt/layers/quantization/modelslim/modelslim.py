@@ -34,6 +34,9 @@ from sglang.srt.layers.quantization.modelslim.schemes import (
     ModelSlimW8A8Int8,
     ModelSlimW8A8Int8MoE,
 )
+from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+    ModelSlimQKHiF8PerTensorScheme,
+)
 from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_mxfp8_dynamic_v_mxfp8_per_channel import (
     ModelSlimQKMXFP8DynamicVMXFP8PerChannelScheme,
 )
@@ -291,6 +294,7 @@ class ModelSlimConfig(QuantizationConfig):
     def _kv_scheme_class(quant_type):
         # Map supported ModelSlim KV formats to their scheme classes.
         kv_quant_schemes = {
+            "QK_HIF8_PER_TENSOR": ModelSlimQKHiF8PerTensorScheme,
             "Q_FP8_DYNAMIC_KV_FP8": ModelSlimQFP8DynamicKVFP8Scheme,
             "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL": (
                 ModelSlimQKMXFP8DynamicVMXFP8PerChannelScheme
@@ -349,6 +353,11 @@ class ModelSlimConfig(QuantizationConfig):
                 has_layer_metadata = True
                 break
         quant_type = self.quant_description.get(f"{resolved_prefix}.quant_type")
+        # HiF8 FA scales are independent of ignored (BF16) projections, including MTP.
+        if self.requested_kv_cache_dtype == "hif8":
+            if quant_type != "QK_HIF8_PER_TENSOR":
+                raise ValueError(f"{resolved_prefix}: hif8 requires QK_HIF8_PER_TENSOR")
+            return self._kv_scheme_class(quant_type)(resolved_prefix, "hif8")
         if quant_type == "FLOAT" or any(
             fnmatchcase(resolved_prefix, ignored)
             or resolved_prefix.startswith(ignored + ".")

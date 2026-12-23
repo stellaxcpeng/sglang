@@ -78,6 +78,19 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
         self.visual = None
+        if getattr(quant_config, "requested_kv_cache_dtype", None) == "hif8":
+            # A BF16 draft block may still have independently calibrated FA scales.
+            attn = self.model.decoder.self_attn
+            if attn.quant_config is None:
+                from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+                    init_modelslim_mla_kv,
+                )
+
+                init_modelslim_mla_kv(
+                    attn,
+                    f"model.layers.{self.config.num_hidden_layers}.self_attn",
+                    kv_config=quant_config,
+                )
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
