@@ -54,7 +54,7 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
 ${UV_PIP_INSTALL} pybind11 decorator attrs evalscope
 
-${PIP_INSTALL} cannbot-dsl==0.8.0
+${PIP_INSTALL} cannbot-dsl==0.8.5
 
 ${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
 ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
