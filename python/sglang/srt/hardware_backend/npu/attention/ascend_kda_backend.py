@@ -1,5 +1,5 @@
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import Optional
 
@@ -26,6 +26,8 @@ class _FlashKDAPrefillPlan:
     cu_seqlens: torch.Tensor
     metadata: torch.Tensor
     offsets: list[int]
+    workspace: Optional[object]
+    state_indices: dict = field(default_factory=dict)
     chunk_indices: Optional[torch.Tensor] = None
     track_indices: Optional[torch.Tensor] = None
 
@@ -39,13 +41,11 @@ class _AscendKDAExtendKernel:
     def __init__(self, use_flash_kda: bool = False):
         self.flash_kda = None
         if use_flash_kda:
-            from sgl_kernel_npu.operators.attention.kda import (
-                flash_kda,
-                flash_kda_metadata,
-            )
+            from sgl_kernel_npu.operators.attention import kda
 
-            self.flash_kda = flash_kda
-            self.flash_kda_metadata = flash_kda_metadata
+            self.flash_kda = kda.flash_kda
+            self.flash_kda_metadata = kda.flash_kda_metadata
+            self.workspace_type = getattr(kda, "FlashKDAWorkspace", None)
 
     def _make_flash_plan(self, q, v, query_start_loc, host_lengths):
         # Ordinary extend builds query_start_loc from these same sequence lengths.
@@ -79,7 +79,8 @@ class _AscendKDAExtendKernel:
                 seqlens=q.shape[1],
                 layout="TND",
             )
-        return _FlashKDAPrefillPlan(cu_seqlens, metadata, offsets)
+        workspace = self.workspace_type() if self.workspace_type is not None else None
+        return _FlashKDAPrefillPlan(cu_seqlens, metadata, offsets, workspace)
 
     def _flash_forward(
         self,
@@ -122,6 +123,7 @@ class _AscendKDAExtendKernel:
                 use_beta_sigmoid_in_kernel=True,
                 lower_bound=lower_bound,
                 layout="TND",
+                **({"workspace": plan.workspace} if plan.workspace is not None else {}),
             )
         if output_h:
             if plan.chunk_indices is None:
@@ -212,12 +214,22 @@ class _AscendKDAExtendKernel:
         # SGLang owns a slot-indexed persistent pool. Gather the active slots in
         # canonical contiguous [N, H, V, K] layout and scatter final_state back.
         num_sequences = query_start_loc.shape[0] - 1
-        source_indices = cache_indices[:num_sequences].to(torch.long)
-        valid_state_mask = source_indices >= 0
-        # Forward metadata may use -1 for a padded request.
-        # Slot 0 is a gather placeholder for that padded row; its computed result
-        # is irrelevant because padded rows are filtered before state writeback.
-        gather_indices = source_indices.clamp_min(0)
+        # Without scratch reuse, skipping per-layer nonzero can exhaust NPU memory.
+        reuse = plan is not None and plan.workspace is not None
+        indices = None
+        if reuse:
+            # Inference tensors have no version counter. Their slot mapping is
+            # fixed for the lifetime of this forward's plan.
+            version = None if cache_indices.is_inference() else cache_indices._version
+            slot_key = (cache_indices, version, num_sequences)
+            indices = plan.state_indices.get(slot_key)
+        if indices is None:
+            source_indices = cache_indices[:num_sequences].to(torch.long)
+            valid_state_mask = source_indices >= 0
+            # Use slot zero only as a read placeholder for padded rows.
+            gather_indices = source_indices.clamp_min(0)
+        else:
+            gather_indices, write_indices, valid_positions = indices
         # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
         initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
         if plan is None:
@@ -254,12 +266,23 @@ class _AscendKDAExtendKernel:
                 output_h=return_intermediate_states,
                 flash_tracking=flash_tracking,
             )
-        valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
-        ssm_states.index_copy_(
-            0,
-            source_indices.index_select(0, valid_positions),
-            final_state.index_select(0, valid_positions).to(dtype=ssm_states.dtype),
-        )
+        if indices is None:
+            # Defer the dynamic-size operation until the first layer is submitted.
+            valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
+            if reuse and valid_positions.numel() == num_sequences:
+                write_indices = source_indices
+                valid_positions = None
+            else:
+                write_indices = source_indices.index_select(0, valid_positions)
+            if reuse:
+                plan.state_indices[slot_key] = (
+                    gather_indices,
+                    write_indices,
+                    valid_positions,
+                )
+        if valid_positions is not None:
+            final_state = final_state.index_select(0, valid_positions)
+        ssm_states.index_copy_(0, write_indices, final_state.to(dtype=ssm_states.dtype))
 
         if return_intermediate_states:
             return out, chunk_states
@@ -460,8 +483,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         tracking = self.forward_metadata
         flash_plan_cache = None
         if self.kernel_dispatcher.extend_kernel.flash_kda is not None:
-            # ForwardMetadata is replaced for each forward. Keep only the
-            # schedule here; the SSM values still come from each layer's pool.
+            # Plans live for one forward. SSM values come from each layer's pool.
             flash_plan_cache = getattr(
                 self.forward_metadata, "ascend_flash_kda_plans", None
             )

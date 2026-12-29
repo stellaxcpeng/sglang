@@ -20,6 +20,42 @@ from sglang.test.test_utils import CustomTestCase
 
 
 class TestAscendFlashKDA(CustomTestCase):
+    @torch.inference_mode()
+    def test_flash_state_writeback(self):
+        kernel = _AscendKDAExtendKernel(use_flash_kda=True)
+        offsets = torch.arange(4, dtype=torch.int32, device="npu")
+        q, k, v, g = torch.randn(4, 1, 3, 2, 128, dtype=torch.bfloat16, device="npu")
+        beta = torch.zeros(1, 3, 2, device="npu")
+        base = torch.randn(4, 2, 128, 128, device="npu")
+        plans = {}
+
+        def run(slots):
+            pool = base.clone()
+            kernel.extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=pool,
+                cache_indices=slots,
+                query_start_loc=offsets,
+                A_log=torch.zeros(2, device="npu"),
+                dt_bias=None,
+                flash_plan_cache=plans,
+            )
+            return pool
+
+        reference = run(offsets[:3])
+        for mapping in ([0, -1, 2], [-1, -1, -1], [0, 1, 2]):
+            slots = torch.tensor(mapping, dtype=torch.int32, device="npu")
+            expected = base.clone()
+            for slot in mapping:
+                if slot >= 0:
+                    expected[slot] = reference[slot]
+            for _ in range(2):
+                torch.testing.assert_close(run(slots), expected, rtol=0, atol=0)
+
     def assert_precision(self, label, actual, expected):
         self.assertEqual(actual.shape, expected.shape)
         self.assertEqual(actual.dtype, expected.dtype)
@@ -238,6 +274,11 @@ class TestAscendFlashKDA(CustomTestCase):
                 kernel.flash_kda_metadata.assert_called_once()
                 repeated_call = kernel.flash_kda.call_args
                 self.assertIs(repeated_call.args[5], first_call.args[5])
+                if kernel.workspace_type is not None:
+                    self.assertIs(
+                        repeated_call.kwargs["workspace"],
+                        first_call.kwargs["workspace"],
+                    )
                 self.assertIs(
                     repeated_call.kwargs["cu_seqlens"], first_call.kwargs["cu_seqlens"]
                 )
@@ -257,6 +298,11 @@ class TestAscendFlashKDA(CustomTestCase):
                 self.assert_precision("next forward output", following, out_ref)
                 self.assertEqual(kernel.flash_kda_metadata.call_count, 2)
                 self.assertIsNot(kernel.flash_kda.call_args.args[5], first_call.args[5])
+                if kernel.workspace_type is not None:
+                    self.assertIsNot(
+                        kernel.flash_kda.call_args.kwargs["workspace"],
+                        first_call.kwargs["workspace"],
+                    )
                 self.assertEqual(metadata.track_ssm_h_src.tolist(), [0, 2])
                 plan = next(iter(metadata.ascend_flash_kda_plans.values()))
                 self.assertEqual(plan.track_indices.tolist(), [0, 3])
